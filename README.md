@@ -2,7 +2,7 @@
 
 # 压铸铝合金模具型腔热平衡微批分片聚合与数值对齐 (`diecast_cavity_align`)
 
-面向高压铝合金压铸（HPDC）多通道型腔热电偶与水冷回路的纯 Python 3.11 标准库后端服务。系统针对逐条、微批、合批、乱序与多分片压射采样执行精确数值对齐归约，结合因果时间水位截断、高基线热流中心化缩放、冷却水流量梯度累积与冷隔风险裁决，并通过 SQLite WAL 事务检查点保证规则版次切换与回滚隔离。
+面向高压铝合金压铸（HPDC）多通道型腔热电偶与水冷回路的纯 Python 3.11 标准库后端服务。系统针对逐条、微批、合批、乱序与多分片压射采样执行精确数值对齐归约，结合因果时间水位截断、高基线热流中心化缩放、冷却水流量梯度累积与冷隔风险裁决，并通过 SQLite WAL 事务检查点保证规则版次切换与回滚隔离。针对换铝锭批次/脱模剂场景，系统支持候选规则在线发布与同批数据影子试行：试行期不扰动在产水阀与型腔统计，由证据聚合自适应决定留档范围，切流与回滚在单事务内原子完成且结果可复现。
 
 ## 本机纯 Python 快速验证与 CLI 探测
 
@@ -23,9 +23,12 @@ PYTHONPATH=src python3 -m diecast_cavity_align.cli fault-replay --shots 64 --see
 
 # 5. 运行流式吞吐、P95 时延与 O(N) 内存基线测试
 PYTHONPATH=src python3 -m diecast_cavity_align.cli bench --items 600 --batches 20 --scaling-check
+
+# 6. 运行换料影子试行场景：同批偏离检出、证据定留档、切流/回滚可复现
+PYTHONPATH=src python3 -m diecast_cavity_align.cli trial --batches 6 --seed 9907
 ```
 
-## 系统架构与七大独立业务模块
+## 系统架构与八大独立业务模块
 
 核心包位于 `src/diecast_cavity_align/`，采用严格单向无环依赖（DAG），跨模块仅通过公开契约文件 `models.py` 与服务入口 `service.py` 交互：
 
@@ -36,10 +39,11 @@ PYTHONPATH=src python3 -m diecast_cavity_align.cli bench --items 600 --batches 2
 | `die_zone_reducer` | 定动模多冷却回路 24 位定点 `Decimal` 分片归约、逐条/微批/合批/乱序/分片精确合并与迟到模次撤回 |
 | `cooling_grad_sched` | 模温机水冷流量梯度微批累积、全局 L2 范数限幅、指数学习率衰减与规则版次切换缓冲清理 |
 | `coldshut_drift_gate` | 冷隔/缩孔异常热区漂移检测、极端风险分防上下溢权重归一与离群热电偶通道隔离 |
-| `diecast_ckpt_db` | SQLite WAL 标定库（`die_rule_versions`、`shot_commits`、`cavity_checkpoints`、`audit_events`）、`BEGIN IMMEDIATE` 乐观锁、幂等重放与回滚隔离 |
+| `diecast_ckpt_db` | SQLite WAL 标定库（`die_rule_versions`、`shot_commits`、`cavity_checkpoints`、`audit_events`、`material_changes`、`trial_runs`、`trial_evidence`）、`BEGIN IMMEDIATE` 乐观锁、幂等重放与回滚隔离 |
 | `cavity_replay_bench` | 多切批/乱序/掩码/撤回等价对拍器与 `tracemalloc` O(N) 时延及内存伸缩基线 |
+| `material_change_trial` | 换料影子试行管线：候选规则同批并行评估、O(区数) 有界证据聚合、按证据定留档范围的切流/回退裁决 |
 
-顶层 `engine.py` 负责串联上述模块并将当前激活标定规则版次同步至归一化、分片归约、冷却梯度调度与冷隔裁决门控。
+顶层 `engine.py` 负责串联上述模块并将当前激活标定规则版次同步至归一化、分片归约、冷却梯度调度与冷隔裁决门控，同时在试行期驱动只读影子管线并保证在产状态零扰动。
 
 ## HTTP 诊断与控制接口
 
@@ -53,10 +57,15 @@ PYTHONPATH=src python3 -m diecast_cavity_align.cli serve --host 127.0.0.1 --port
 
 - `GET /healthz`：存活探针与当前激活规则版次
 - `GET /routes`：列出全部已注册路由清单
-- `POST /api/v1/diecast/shots`：提交压射热电偶采样批，执行水位过滤、掩码剥离、精确分片归约、冷却流梯度更新与检查点落盘
+- `POST /api/v1/diecast/shots`：提交压射热电偶采样批，执行水位过滤、掩码剥离、精确分片归约、冷却流梯度更新与检查点落盘；响应附带本次换料的 `valve_settings`（水阀设定）、`coldshut_conclusion`（冷隔结论）与 `traceability_report`（追溯核账），试行期额外附带 `shadow_trial` 影子评估块
 - `GET /api/v1/diecast/checkpoint`：查询当前规则版次下的最新检查点修订号、型腔热平衡摘要与各冷却回路设定流量
 - `GET /api/v1/diecast/audit?limit=30`：查询标定版次列表、批次提交台账与审计事件流
 - `POST /api/v1/diecast/rollback`：原子回滚激活标定规则版次，作废新版次脏提交并恢复目标版次状态摘要
+- `POST /api/v1/diecast/material-changes`：开启换料事件（铝锭批次/脱模剂），可同步在线发布候选规则（保持非激活）并注册影子试行
+- `GET /api/v1/diecast/material-changes?change_id=`：查询换料台账列表或单次换料的追溯核账报告
+- `GET /api/v1/diecast/trials?trial_id=`：查询试行列表或单次试行的小区证据聚合与留档裁决
+- `POST /api/v1/diecast/trials/promote`：原子切流至候选规则版次，采纳影子状态作为新版次首个检查点
+- `POST /api/v1/diecast/trials/abort`：放弃试行中的候选规则，在产水阀与型腔统计不受任何影响
 
 详细架构说明与接口契约见 [docs/DESIGN.md](docs/DESIGN.md) 与 [docs/SPEC.md](docs/SPEC.md)。
 
@@ -65,7 +74,7 @@ PYTHONPATH=src python3 -m diecast_cavity_align.cli serve --host 127.0.0.1 --port
 在保持当前 v1 数值与接口契约不变的前提下，设计与规范文档中预留了三类可扩展演进方向：
 
 1. **动态混合微批打包对齐**：支持同一提交窗口内不同模穴数模具的变长微批打包，并在归约前按型腔掩码长度自动对齐。
-2. **双版次金丝雀影子回滚隔离**：允许在主规则版次运行的同时挂载只读影子版次并行评估冷隔风险，不污染主检查点序列。
+2. **双版次金丝雀影子回滚隔离**：已由 `material_change_trial` 落地——候选规则以只读影子管线并行评估冷隔风险，不污染主检查点序列，切流/回滚原子可复现。
 3. **离群分片自适应降权与增量对账快照**：对持续漂移的热电偶分片引入平滑衰减权重，并支持按时间水位导出增量对账快照。
 
 ## 可选容器化部署

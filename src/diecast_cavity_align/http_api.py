@@ -10,8 +10,11 @@ from urllib.parse import parse_qs, urlparse
 
 from diecast_cavity_align.diecast_ckpt_db import (
     IdempotencyConflictError,
+    MaterialChangeNotFoundError,
     OptimisticLockError,
     RuleVersionNotFoundError,
+    TrialNotFoundError,
+    TrialStateError,
 )
 from diecast_cavity_align.engine import DiecastAlignmentEngine
 
@@ -38,6 +41,31 @@ ROUTE_CATALOG = (
         "method": "POST",
         "path": "/api/v1/diecast/rollback",
         "summary": "Roll back active die calibration rule version and isolate stale state",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/diecast/material-changes",
+        "summary": "Open an ingot/release-agent material change, optionally publishing a candidate rule and shadow trial",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v1/diecast/material-changes",
+        "summary": "List material changes or fetch one change traceability report via ?change_id=",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v1/diecast/trials",
+        "summary": "List shadow trials or fetch one trial evidence view via ?trial_id=",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/diecast/trials/promote",
+        "summary": "Atomically cut production over to a shadow trial candidate rule",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/diecast/trials/abort",
+        "summary": "Abandon a shadowing trial without disturbing production valves or statistics",
     },
 )
 
@@ -96,16 +124,20 @@ class DiecastHttpRouter:
                 }
             watermark = payload.get("watermark_ts_ms")
             expected_rev = payload.get("expected_revision")
+            change_id = payload.get("material_change_id")
             try:
                 result = self._engine.process_shot_batch(
                     batch_key=batch_key,
                     readings=readings,
                     watermark_ts_ms=int(watermark) if watermark is not None else None,
                     expected_revision=int(expected_rev) if expected_rev is not None else None,
+                    material_change_id=str(change_id) if change_id is not None else None,
                 )
                 return HTTPStatus.OK, result
-            except (OptimisticLockError, IdempotencyConflictError) as exc:
+            except (OptimisticLockError, IdempotencyConflictError, TrialStateError) as exc:
                 return HTTPStatus.CONFLICT, {"error": str(exc)}
+            except MaterialChangeNotFoundError as exc:
+                return HTTPStatus.NOT_FOUND, {"error": str(exc)}
             except (KeyError, ValueError, TypeError) as exc:
                 return HTTPStatus.BAD_REQUEST, {"error": f"Invalid shot payload: {exc}"}
 
@@ -125,6 +157,86 @@ class DiecastHttpRouter:
                 return HTTPStatus.OK, result
             except RuleVersionNotFoundError as exc:
                 return HTTPStatus.NOT_FOUND, {"error": str(exc)}
+
+        if verb == "POST" and path == "/api/v1/diecast/material-changes":
+            payload, err = self._parse_json_body(body)
+            if err is not None:
+                return HTTPStatus.BAD_REQUEST, {"error": err}
+            change_id = str(payload.get("change_id", "")).strip()
+            ingot_batch = str(payload.get("ingot_batch", "")).strip()
+            release_agent = str(payload.get("release_agent", "")).strip()
+            if not change_id or not ingot_batch or not release_agent:
+                return HTTPStatus.BAD_REQUEST, {
+                    "error": "Payload must include 'change_id', 'ingot_batch', and 'release_agent'"
+                }
+            candidate_rule = payload.get("candidate_rule")
+            trial_config = payload.get("trial")
+            if candidate_rule is not None and not isinstance(candidate_rule, dict):
+                return HTTPStatus.BAD_REQUEST, {"error": "'candidate_rule' must be an object"}
+            if trial_config is not None and not isinstance(trial_config, dict):
+                return HTTPStatus.BAD_REQUEST, {"error": "'trial' must be an object"}
+            try:
+                result = self._engine.open_material_change(
+                    change_id=change_id,
+                    ingot_batch=ingot_batch,
+                    release_agent=release_agent,
+                    note=str(payload.get("note", "")),
+                    candidate_rule=candidate_rule,
+                    trial_config=trial_config,
+                )
+                return HTTPStatus.OK, result
+            except TrialStateError as exc:
+                return HTTPStatus.CONFLICT, {"error": str(exc)}
+            except (KeyError, ValueError, TypeError) as exc:
+                return HTTPStatus.BAD_REQUEST, {"error": f"Invalid material change payload: {exc}"}
+
+        if verb == "GET" and path == "/api/v1/diecast/material-changes":
+            change_id = (query.get("change_id") or [""])[0].strip()
+            if not change_id:
+                return HTTPStatus.OK, self._engine.list_material_changes_view()
+            try:
+                return HTTPStatus.OK, self._engine.get_material_change_view(change_id)
+            except MaterialChangeNotFoundError as exc:
+                return HTTPStatus.NOT_FOUND, {"error": str(exc)}
+
+        if verb == "GET" and path == "/api/v1/diecast/trials":
+            trial_id = (query.get("trial_id") or [""])[0].strip()
+            if not trial_id:
+                return HTTPStatus.OK, self._engine.list_trials_view()
+            try:
+                return HTTPStatus.OK, self._engine.get_trial_view(trial_id)
+            except TrialNotFoundError as exc:
+                return HTTPStatus.NOT_FOUND, {"error": str(exc)}
+
+        if verb == "POST" and path == "/api/v1/diecast/trials/promote":
+            payload, err = self._parse_json_body(body)
+            if err is not None:
+                return HTTPStatus.BAD_REQUEST, {"error": err}
+            trial_id = str(payload.get("trial_id", "")).strip()
+            if not trial_id:
+                return HTTPStatus.BAD_REQUEST, {"error": "Payload must include 'trial_id'"}
+            try:
+                return HTTPStatus.OK, self._engine.promote_trial(trial_id)
+            except TrialNotFoundError as exc:
+                return HTTPStatus.NOT_FOUND, {"error": str(exc)}
+            except TrialStateError as exc:
+                return HTTPStatus.CONFLICT, {"error": str(exc)}
+
+        if verb == "POST" and path == "/api/v1/diecast/trials/abort":
+            payload, err = self._parse_json_body(body)
+            if err is not None:
+                return HTTPStatus.BAD_REQUEST, {"error": err}
+            trial_id = str(payload.get("trial_id", "")).strip()
+            if not trial_id:
+                return HTTPStatus.BAD_REQUEST, {"error": "Payload must include 'trial_id'"}
+            try:
+                return HTTPStatus.OK, self._engine.abort_trial(
+                    trial_id, reason=str(payload.get("reason", ""))
+                )
+            except TrialNotFoundError as exc:
+                return HTTPStatus.NOT_FOUND, {"error": str(exc)}
+            except TrialStateError as exc:
+                return HTTPStatus.CONFLICT, {"error": str(exc)}
 
         return HTTPStatus.NOT_FOUND, {"error": f"Route not found: {verb} {path}"}
 

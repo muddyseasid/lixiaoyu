@@ -15,7 +15,7 @@
 
 ## 2. 模块依赖 DAG
 
-七个独立业务子包位于 `src/diecast_cavity_align/`，严格维持单向无环依赖，跨模块仅允许导入公开契约（`models.py`、`service.py`、`__init__.py`）：
+八个独立业务子包位于 `src/diecast_cavity_align/`，严格维持单向无环依赖，跨模块仅允许导入公开契约（`models.py`、`service.py`、`__init__.py`）：
 
 ```text
 Level 0:  shot_cycle_loader          diecast_ckpt_db
@@ -26,8 +26,8 @@ Level 2:  die_zone_reducer                  |
                /    \                       |
 Level 3: cooling_grad_sched  coldshut_drift_gate
                \        |       /           |
-Level 4:       cavity_replay_bench <--------+
-                        |
+Level 4:       cavity_replay_bench     material_change_trial
+                        |       /           |
 Top:                engine.py -> cli.py / http_api.py
 ```
 
@@ -70,9 +70,21 @@ Top:                engine.py -> cli.py / http_api.py
 ### 3.7 有界 O(N) 流式内存控制 (`cavity_replay_bench`)
 
 - 归约器与调度器仅维护按型腔区数 `Z` 缩放的常量累加器，不保留历史全量样本列表。`benchmark_memory_scaling` 通过 `tracemalloc` 验证 `N` 与 `2N` 规模下峰值内存呈有界线性/近常量增长。
+- 引擎采样热路径对 `shot_commits` 仅按 `batch_key` 单行点查（`get_commit`），不做全表扫描；换料核账计数走 SQL 聚合，最近提交按 `LIMIT 8` 截断，保证高载压铸下逐批时延与内存均不随班次增长。
+
+### 3.8 换料影子试行与按证据定留档 (`material_change_trial`, `diecast_ckpt_db`, `engine.py`)
+
+针对换铝锭批次/脱模剂后型腔温度偏离、冷隔报废与换料核账同步恶化的场景，系统将换料建模为一等公民事件，并把新标定规则的上线拆成"发布—试行—切流/回退"三段：
+
+- **换料事件与核账**：`material_changes` 记录铝锭批次与脱模剂号，开启新事件在同事务内关闭旧事件；`shot_commits.change_id` 把每个提交批次归属到对应换料，采样入口据此输出本次换料的水阀设定、冷隔结论与追溯核账报告。
+- **候选规则在线发布**：候选版次以 `is_active=0` 注册即完成发布，不进入在产管线；同一时刻仅允许一个 `shadowing` 试行。
+- **同批影子评估**：`ShadowTrialPipeline` 为候选规则持有独立的归一化器、归约器、梯度调度器与冷隔门控，消费与在产管线完全相同的 `accepted`/`masked` 批次，产出候选水阀设定与候选门控报告；在产 `cavity_checkpoints`、水阀流量与型腔统计在试行期零扰动（对照引擎逐批摘要一致）。
+- **有界证据聚合**：每批观察按区折叠进 `trial_evidence` 单行滚动聚合（批数、模次数、概率差和/绝对值和/峰值、双方告警计数），并与在产提交写入同一 `BEGIN IMMEDIATE` 事务；聚合规模 O(区数)，不随班次增长。影子状态快照 `shadow_state_json` 同事务落盘，引擎重启后精确恢复，保证跨重启可复现。
+- **按证据定留档范围**：`assess_trial_evidence` 为纯函数裁决——证据在最小留档批数即结论一致（候选各区不劣于在产→`promote_ready`；劣化区占比达到一致性阈值→`rollback_ready`）则立即定档，缩短换料周期；证据混杂则延长留档直至上限；到达上限仍混杂时保守裁决 `rollback_ready`，宁可拖慢换料也不放废件流入。
+- **原子切流与可复现回滚**：`promote_trial` 在单事务内翻转激活版次、写入候选版次首个检查点（采纳影子累加器与水阀设定）并终结试行；并发切流/放弃由引擎锁与乐观锁序列化，败者收到 `409`，同一输入序列重放得到逐位一致的状态摘要。切流后回滚沿用既有 `rollback_to_version`，恢复基线版次在试行前留下的最新检查点。
 
 ## 4. Phase-2 演进预留挂点
 
 1. **动态混合微批打包对齐（Mixed Micro-Batch Packing）**：在 `shot_cycle_loader` 预留 `channel_group_id` 扩展位，后续支持单次提交混装多套模具变长热电偶序列并按掩码边界分槽归约。
-2. **双版次金丝雀影子评估（Canary Dual-Version Shadowing）**：在 `engine.py` 扩展只读影子版次管线，对新标定规则并行运行 `coldshut_drift_gate` 评估而不推进主表 `cavity_checkpoints` 修订号。
+2. **双版次金丝雀影子评估（Canary Dual-Version Shadowing）**：已由 `material_change_trial` 落地（见 3.8），后续可在多候选并行与流量加权方向继续演进。
 3. **离群分片自适应降权与增量对账快照（Adaptive Outlier Downweighting）**：在 `die_zone_reducer` 与 `coldshut_drift_gate` 之间增加连续漂移衰减因子接口，结合 `diecast_ckpt_db` 支持按水位区间导出增量对账快照。
